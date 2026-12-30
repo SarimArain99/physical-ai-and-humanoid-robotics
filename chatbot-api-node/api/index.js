@@ -15,7 +15,7 @@ import { createPgRateLimitStore } from "../rate-limit-store.js";
 import { duplicateSignupGuard, resetMailGuard } from "../auth-guards.js";
 // --- Workstream D (RAG): retrieval lives in retrieval.js; index.js only
 // wires it into the two chat handlers and /api/health. ---
-import { searchQdrant, buildGroundedSystemPrompt, FALLBACK_SYSTEM_PROMPT, getRagStatus, checkRagReachable } from "../retrieval.js";
+import { searchBook, buildGroundedSystemPrompt, FALLBACK_SYSTEM_PROMPT, getRagStatus, checkRagReachable } from "../retrieval.js";
 const { Pool } = pg;
 
 const app = express();
@@ -391,7 +391,7 @@ export function finalMeta(retrieval, assistantContent) {
     // widget hides sources on refusal and shows the ungrounded note
     // only when retrieval actually failed.
     grounded: retrieval.available,
-    retrieval: retrieval.available ? "qdrant" : "fallback",
+    retrieval: retrieval.available ? "bundled-bm25" : "fallback",
     reason: retrieval.error || null,
     sources: refusal ? [] : retrieval.sources,
     refusal,
@@ -413,7 +413,7 @@ app.post("/api/chat", async (req, res) => {
   // answer ONLY from them. The stored session history's system message
   // is dropped here — the per-request grounded prompt replaces it, so
   // old sessions (which stored the whole-book dump) benefit too. ---
-  const retrieval = await searchQdrant(openai, message);
+  const retrieval = await searchBook(message);
   const messages = [
     { role: "system", content: retrieval.available ? buildGroundedSystemPrompt(retrieval.sources) : FALLBACK_SYSTEM_PROMPT },
     // Finding #8: only the most recent exchanges go to the model — a
@@ -431,7 +431,7 @@ app.post("/api/chat", async (req, res) => {
     // First event is metadata, not answer text: grounded true/false,
     // why (when falling back), and the sources the widget shows under
     // the answer. The widget ignores it if it only reads content.
-    res.write(`data: ${JSON.stringify({ meta: { grounded: retrieval.available, retrieval: retrieval.available ? "qdrant" : "fallback", reason: retrieval.error || null, sources: retrieval.sources } })}\n\n`);
+    res.write(`data: ${JSON.stringify({ meta: { grounded: retrieval.available, retrieval: retrieval.available ? "bundled-bm25" : "fallback", reason: retrieval.error || null, sources: retrieval.sources } })}\n\n`);
 
     const stream = await openai.chat.completions.create({
       model: "gpt-4o-mini",
@@ -483,7 +483,7 @@ app.post("/api/chat/selected", async (req, res) => {
   // --- Workstream D (RAG): same retrieval as /api/chat, but the query
   // is the question + the highlighted text, and the highlighted text is
   // the primary context in the grounded prompt. ---
-  const retrieval = await searchQdrant(openai, `${message}\n${selected_text}`);
+  const retrieval = await searchBook(`${message}\n${selected_text}`);
   const messages = [
     { role: "system", content: retrieval.available ? buildGroundedSystemPrompt(retrieval.sources, { selectedText: selected_text }) : FALLBACK_SYSTEM_PROMPT },
     // Finding #8: only the most recent exchanges go to the model.
@@ -498,7 +498,7 @@ app.post("/api/chat/selected", async (req, res) => {
     res.setHeader("Connection", "keep-alive");
 
     // Metadata first (see /api/chat): grounded flag, reason, sources.
-    res.write(`data: ${JSON.stringify({ meta: { grounded: retrieval.available, retrieval: retrieval.available ? "qdrant" : "fallback", reason: retrieval.error || null, sources: retrieval.sources } })}\n\n`);
+    res.write(`data: ${JSON.stringify({ meta: { grounded: retrieval.available, retrieval: retrieval.available ? "bundled-bm25" : "fallback", reason: retrieval.error || null, sources: retrieval.sources } })}\n\n`);
 
     const stream = await openai.chat.completions.create({
       model: "gpt-4o-mini",
@@ -976,29 +976,18 @@ app.get("/api/health", async (req, res) => {
   // Key presence only — never the value. "missing" explains at a glance
   // why every AI endpoint returns "Error connecting to AI.".
   const ragStatus = getRagStatus();
-  // Live reachability, not just env presence: "configured" only says
-  // the vars exist — the chat can still fall back with "fetch failed"
-  // when the cluster itself is unreachable (wrong URL, paused or
-  // deleted cluster, network/TLS failure). Probe once so health
-  // reports what the chat will actually do. Nothing on this path is
-  // used by the frontend on page load, so a slow probe only slows a
-  // diagnostic call.
-  let reachable = null;
-  let reachableError = null;
-  if (ragStatus.qdrant === "configured") {
-    const probe = await checkRagReachable();
-    reachable = probe.reachable;
-    reachableError = probe.reason;
-  }
+  // Card-free bundled retrieval: no external cluster to probe, so
+  // reachability is just "the bundled chunks loaded".
+  const probe = await checkRagReachable();
+  const reachable = probe.reachable;
+  const reachableError = probe.reason;
   res.json({
     status: "ok",
     contextChars: textbookContext.length,
     openai: process.env.OPENAI_API_KEY ? "configured" : "missing",
     model: "gpt-4o-mini",
-    // --- Workstream D (RAG): qdrant "configured" only when BOTH
-    // QDRANT_URL and QDRANT_API_KEY are set; "missing" lists which are
-    // absent. No values are ever returned. `reachable` is the live
-    // probe: false + reachableError names why retrieval fails. ---
+    // RAG: bundled BM25 over book-chunks.js (card-free, no Qdrant).
+    // `reachable` false + reachableError names why retrieval fails.
     rag: { ...ragStatus, reachable, reachableError },
   });
 });
@@ -1012,15 +1001,8 @@ const PORT = process.env.PORT || 8000;
 if (!process.env.VERCEL) {
   app.listen(PORT, () => {
     console.log(`Node Chatbot API running on port ${PORT}`);
-    // --- Workstream D (RAG): fail loudly at startup when Qdrant is not
-    // configured — the chat still works, but ungrounded (see the
-    // fallback in the chat handlers). Never log a URL or a key. ---
     const ragStatus = getRagStatus();
-    if (ragStatus.qdrant === "configured") {
-      console.log(`RAG (Qdrant): configured — collection "${ragStatus.collection}", top-${ragStatus.topK}, ${ragStatus.embeddingModel}.`);
-    } else {
-      console.error(`RAG (Qdrant): MISSING ${ragStatus.missing.join(" and ")} — chat will answer WITHOUT chapter retrieval (fallback mode). Set QDRANT_URL and QDRANT_API_KEY in the backend's Vercel env vars, then run node scripts/ingest.js.`);
-    }
+    console.log(`RAG (bundled BM25): ${ragStatus.chunks} chunks, top-${ragStatus.topK}, no external vector DB.`);
   });
 }
 
